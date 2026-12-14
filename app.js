@@ -10,17 +10,77 @@ function presets(){let p=$('preset');p.replaceChildren();all().forEach(([name,no
 function strings(){let s=$('strings');s.replaceChildren();tuning().forEach((n,i)=>{let b=document.createElement('button');b.innerHTML=`<small>${6-i}. tel</small>${noteName(n)}`;b.setAttribute('aria-label',`${6-i}. tel ${full(n)}`);b.onclick=()=>{auto=false;selected=i;resetPitch();idle(running?'Teli çal':'Mikrofonu başlat');updateStrings()};s.append(b)});updateStrings()}
 function updateStrings(){[...$('strings').children].forEach((b,i)=>{b.classList.toggle('selected',i===selected);b.classList.toggle('done',done.has(i));b.setAttribute('aria-pressed',i===selected)});$('auto').setAttribute('aria-pressed',auto);$('auto').textContent=auto?'Otomatik':'Manuel'}
 function resetPitch(){history=[];stableSince=0;lastIndex=-1;lastValid=0}
-function idle(msg){let n=tuning()[selected];$('note').innerHTML=noteName(n)+'<sub>'+ (Math.floor(n/12)-1)+'</sub>';$('freq').textContent=hz(n).toFixed(2)+' Hz';$('cent').textContent='— cent';$('cent').style.color='var(--muted)';$('status').textContent=msg;$('needle').setAttribute('opacity','.22');$('needle').setAttribute('transform','rotate(0 170 174)')}
+function idle(msg){angle=goal=0;let n=tuning()[selected];$('note').innerHTML=noteName(n)+'<sub>'+ (Math.floor(n/12)-1)+'</sub>';$('freq').textContent=hz(n).toFixed(2)+' Hz';$('cent').textContent='— cent';$('cent').style.color='var(--muted)';$('status').textContent=msg;$('needle').setAttribute('opacity','.22');$('needle').setAttribute('transform','rotate(0 170 174)')}
 function changePreset(i){presetIndex=i;selected=0;done.clear();resetPitch();presets();strings();idle(running?'Teli çal':'Mikrofonu başlat');store()}
 for(let i=0;i<=50;i++){let a=Math.PI-i*Math.PI/50,r=i%5===0?143:151;let l=document.createElementNS('http://www.w3.org/2000/svg','line');for(let [k,v] of Object.entries({x1:170+158*Math.cos(a),y1:174-158*Math.sin(a),x2:170+r*Math.cos(a),y2:174-r*Math.sin(a),stroke:'var(--muted)','stroke-opacity':i%5===0?.85:.45,'stroke-width':i%5===0?2:1}))l.setAttribute(k,v);$('ticks').append(l)}
-// YIN cumulative mean normalized difference; first credible trough, then parabolic refinement.
-function yin(buf,sr){let rms=0,mean=0;for(let v of buf)mean+=v;mean/=buf.length;for(let v of buf)rms+=(v-mean)**2;rms=Math.sqrt(rms/buf.length);if(rms<.004)return null;let max=Math.min(Math.floor(sr/32),Math.floor(buf.length/2)-1),min=Math.max(2,Math.floor(sr/1100)),w=buf.length-max,d=new Float32Array(max+1);let sum=0;d[0]=1;for(let t=1;t<=max;t++){let s=0;for(let j=0;j<w;j++){let e=buf[j]-buf[j+t];s+=e*e}sum+=s;d[t]=sum?s*t/sum:1}let t=min;while(t<max){if(d[t]<.15){while(t+1<max&&d[t+1]<d[t])t++;break}t++}if(t>=max)return null;let a=d[t-1],b=d[t],c=d[t+1],den=2*(2*b-a-c),offset=den?(a-c)/den:0;return sr/(t+Math.max(-.5,Math.min(.5,offset)))}
+// Average samples before decimation to keep the analysis cost low on phones.
+const samples=new Float32Array(4096), diff=new Float64Array(2048);
+function yin(buf,sr){
+  const step=Math.max(1,Math.floor(sr/18000)), rate=sr/step;
+  const count=Math.min(samples.length,Math.floor(buf.length/step),Math.ceil(rate*.09));
+  let sum=0,power=0;
+  for(let i=0,j=buf.length-count*step;i<count;i++){
+    let x=0;
+    for(let k=0;k<step;k++)x+=buf[j++];
+    x/=step;
+    samples[i]=x;sum+=x;power+=x*x;
+  }
+  if(power/count-(sum/count)**2<.003**2)return null;
+  const max=Math.min(Math.ceil(rate/32),Math.floor(count/2)-1), width=count-max;
+
+  for(let lag=1;lag<=max;lag++){
+    let error=0;
+    for(let i=0;i<width;i++){
+      const e=samples[i]-samples[i+lag];
+      error+=e*e;
+    }
+    diff[lag]=error;
+
+  }
+  // YIN threshold. Refine on the unnormalized difference to avoid pitch bias.
+  let cumulative=0,period=0,quality=Infinity;
+  for(let lag=1;lag<max;lag++){
+    cumulative+=diff[lag];
+    if(lag<rate/1200||diff[lag]>diff[lag-1]||diff[lag]>=diff[lag+1])continue;
+    const slope=diff[lag+1]-diff[lag-1];
+    const curvature=diff[lag+1]+diff[lag-1]-2*diff[lag];
+    const score=(diff[lag]-slope*slope/(8*curvature))*lag/cumulative;
+    if(!(score<.15))continue;
+    if(period){
+      // A loud second or third harmonic can produce an earlier shallow minimum.
+      const multiple=lag/period<1.75 ? 1.5 : Math.round(lag/period);
+      if(multiple>4)break;
+      if(Math.abs(lag-multiple*period)>multiple+lag*.025||
+         quality-score<.012||score>quality*.45)continue;
+    }
+    period=lag;quality=score;
+  }
+  if(!period)return null;
+  const a=diff[period-1],b=diff[period],c=diff[period+1];
+  return rate/(period+.5*(a-c)/(a+c-2*b));
+}
 function drawWave(buf){let c=$('wave'),w=c.clientWidth,h=c.clientHeight,dpr=Math.min(devicePixelRatio||1,2);if(c.width!==Math.round(w*dpr)||c.height!==Math.round(h*dpr)){c.width=Math.round(w*dpr);c.height=Math.round(h*dpr)}let g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);g.strokeStyle=getComputedStyle(document.body).getPropertyValue('--accent').trim();g.lineWidth=2*dpr;g.lineCap='round';for(let i=0;i<48;i++){let amp=0;if(buf){let start=Math.floor(i*buf.length/48),end=Math.floor((i+1)*buf.length/48);for(let j=start;j<end;j++)amp+=buf[j]**2;amp=Math.sqrt(amp/(end-start))}let x=(i+.5)*c.width/48,y=Math.max(dpr,Math.min(c.height*.42,amp*c.height*3));g.globalAlpha=.25+ .75*Math.sin(Math.PI*(i+.5)/48);g.beginPath();g.moveTo(x,c.height/2-y);g.lineTo(x,c.height/2+y);g.stroke()}}
-let lastAnalysis=0;
-function loop(t){if(!running)return;frame=requestAnimationFrame(loop);if(t-lastAnalysis<75)return;lastAnalysis=t;analyser.getFloatTimeDomainData(buffer);drawWave(buffer);if(performance.now()<muteUntil){idle('Referans ses çalınıyor');return}let f=yin(buffer,ctx.sampleRate);if(!f||!Number.isFinite(f)){if(t-lastValid>400){resetPitch();idle('Teli çal')}return}lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/440))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');$('needle').setAttribute('transform',`rotate(${Math.max(-50,Math.min(50,cents))*1.75} 170 174)`);$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350){done.add(selected);updateStrings()}}else stableSince=0}
+let lastAnalysis=0,lastFrame=0,angle=0,goal=0;
+function loop(t){
+  if(!running)return;
+  frame=requestAnimationFrame(loop);
+  const dt=Math.min(40,t-lastFrame);
+  lastFrame=t;
+  if(t-lastAnalysis>=30){
+    lastAnalysis=t;
+    analyze(t);
+  }
+  if(angle!==goal){
+    angle+=(goal-angle)*(1-Math.exp(-dt/55));
+    if(Math.abs(goal-angle)<.01)angle=goal;
+    $('needle').setAttribute('transform','rotate('+angle+' 170 174)');
+  }
+}
+function analyze(t){
+  analyser.getFloatTimeDomainData(buffer);drawWave(buffer);if(performance.now()<muteUntil){resetPitch();idle('Referans ses çalınıyor');return}let f=yin(buffer,ctx.sampleRate);if(!f||!Number.isFinite(f)){stableSince=0;if(lastValid&&t-lastValid>300){resetPitch();idle('Teli çal')}return}lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/440))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');goal=Math.max(-50,Math.min(50,cents))*1.8;$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350&&!done.has(selected)){done.add(selected);updateStrings()}}else {stableSince=0;if(Math.abs(cents)>5&&done.delete(selected))updateStrings()}}
 let buffer;
 async function audio(){if(!ctx||ctx.state==='closed')ctx=new (window.AudioContext||window.webkitAudioContext)();if(ctx.state==='suspended'||ctx.state==='interrupted')await ctx.resume();return ctx}
-async function start(){if(pending)return;pending=true;$('mic').disabled=true;$('error').textContent='';try{if(!navigator.mediaDevices?.getUserMedia)throw new Error('Mikrofon için HTTPS bağlantısı gerekir.');await audio();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1},video:false});await audio();analyser=ctx.createAnalyser();analyser.fftSize=4096;buffer=new Float32Array(analyser.fftSize);ctx.createMediaStreamSource(stream).connect(analyser);running=true;resetPitch();$('mic').textContent='Mikrofonu durdur';idle('Teli çal');frame=requestAnimationFrame(loop);stream.getAudioTracks().forEach(track=>track.onended=stop)}catch(e){stop();$('error').textContent=e.name==='NotAllowedError'?'Mikrofon izni verilmedi. Safari veya iPhone ayarlarından izin ver.':e.message||'Mikrofon başlatılamadı.'}finally{pending=false;$('mic').disabled=false}}
+async function start(){if(pending)return;pending=true;$('mic').disabled=true;$('error').textContent='';try{if(!navigator.mediaDevices?.getUserMedia)throw new Error('Mikrofon için HTTPS bağlantısı gerekir.');await audio();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1},video:false});await audio();analyser=ctx.createAnalyser();analyser.fftSize=Math.min(32768,2**Math.ceil(Math.log2(ctx.sampleRate*.08)));buffer=new Float32Array(analyser.fftSize);ctx.createMediaStreamSource(stream).connect(analyser);running=true;resetPitch();$('mic').textContent='Mikrofonu durdur';idle('Teli çal');frame=requestAnimationFrame(loop);stream.getAudioTracks().forEach(track=>track.onended=stop)}catch(e){stop();$('error').textContent=e.name==='NotAllowedError'?'Mikrofon izni verilmedi. Safari veya iPhone ayarlarından izin ver.':e.message||'Mikrofon başlatılamadı.'}finally{pending=false;$('mic').disabled=false}}
 function stop(){running=false;cancelAnimationFrame(frame);if(stream){stream.getTracks().forEach(t=>{t.onended=null;t.stop()});stream=null}resetPitch();$('mic').textContent='Mikrofonu başlat';idle('Mikrofonu başlat');drawWave(null)}
 $('mic').onclick=()=>running?stop():start();$('tone').onclick=async()=>{try{await audio();if(refOsc){try{refOsc.stop()}catch{}refOsc=null;muteUntil=performance.now()+250;$('tone').textContent='♪ Referans ses';return}let o=ctx.createOscillator(),g=ctx.createGain();o.type='triangle';o.frequency.value=hz(tuning()[selected]);let now=ctx.currentTime;g.gain.setValueAtTime(0,now);g.gain.linearRampToValueAtTime(.12,now+.05);g.gain.setValueAtTime(.12,now+1.2);g.gain.linearRampToValueAtTime(0,now+1.6);o.connect(g).connect(ctx.destination);refOsc=o;muteUntil=performance.now()+1850;$('tone').textContent='■ Sesi durdur';o.start();o.stop(now+1.65);o.onended=()=>{if(refOsc===o){refOsc=null;$('tone').textContent='♪ Referans ses'}o.disconnect();g.disconnect()}}catch(e){$('error').textContent='Referans ses başlatılamadı.'}};
 $('preset').onchange=e=>changePreset(+e.target.value);$('auto').onclick=()=>{auto=!auto;resetPitch();updateStrings()};$('theme').onclick=()=>{appearance=document.body.classList.contains('light')?'dark':'light';theme();store()};$('appearance').onchange=e=>{appearance=e.target.value;theme();store()};matchMedia('(prefers-color-scheme:light)').addEventListener('change',theme);
