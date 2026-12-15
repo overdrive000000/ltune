@@ -77,7 +77,27 @@ function fundamental(coarse,rate,count,meanSquare){
     y=y*cos+x*sin;x=next;
   }
   const minPower=meanSquare*width*width*.001;
-  if(Math.min(ar*ar+ai*ai,br*br+bi*bi)<minPower)return coarse;
+  const strength=Math.min(ar*ar+ai*ai,br*br+bi*bi)/minPower;
+  if(strength<.05)return coarse;
+  // With a weak fundamental, require consistent phase drift in both halves.
+  // A different microphone response can otherwise switch us to the sharper overtones.
+  if(strength<1){
+    const half=Math.floor(shift/2);
+    let mr=0,mi=0;
+    x=1;y=0;
+    for(let i=0;i<width;i++){
+      const v=samples[i+half]*(.5-.5*Math.cos(2*Math.PI*i/(width-1)));
+      mr+=v*x;mi-=v*y;
+      const next=x*cos-y*sin;
+      y=y*cos+x*sin;x=next;
+    }
+    if(mr*mr+mi*mi<minPower*.05)return coarse;
+    const first=Math.atan2(mi*ar-mr*ai,mr*ar+mi*ai)-omega*half;
+    const last=Math.atan2(bi*mr-br*mi,br*mr+bi*mi)-omega*(shift-half);
+    const wrap=v=>Math.atan2(Math.sin(v),Math.cos(v));
+    const delta=Math.abs(wrap(first)/half-wrap(last)/(shift-half))/omega;
+    if(delta>.003)return coarse;
+  }
   const phase=Math.atan2(bi*ar-br*ai,br*ar+bi*ai)-omega*shift;
   const drift=Math.atan2(Math.sin(phase),Math.cos(phase));
   const refined=coarse+drift*rate/(2*Math.PI*shift);
