@@ -3,7 +3,8 @@ const $=id=>document.getElementById(id), names=['C','C♯','D','E♭','E','F','F
 const builtins=[['E Standard',[40,45,50,55,59,64]],['Drop D',[38,45,50,55,59,64]],['D Standard',[38,43,48,53,57,62]],['Drop C',[36,43,48,53,57,62]],['C Standard',[36,41,46,51,55,60]],['Drop B',[35,42,47,52,56,61]],['B Standard',[35,40,45,50,54,59]],['Drop A',[33,40,45,50,54,59]],['E♭ Standard',[39,44,49,54,58,63]],['C♯ Standard',[37,42,47,52,56,61]],['Drop C♯',[37,44,49,54,58,63]],['Open D',[38,45,50,54,57,62]],['Open G',[38,43,50,55,59,62]],['Open E',[40,47,52,56,59,64]],['Open C',[36,43,48,55,60,64]],['Open A',[40,45,52,57,61,64]],['DADGAD',[38,45,50,55,57,62]],['Double Drop D',[38,45,50,55,59,62]],['New Standard',[36,43,50,57,64,67]]];
 const validCustom=x=>Array.isArray(x)&&x.length<=100&&x.every(p=>Array.isArray(p)&&typeof p[0]==='string'&&p[0].trim().length>0&&p[0].length<=40&&Array.isArray(p[1])&&p[1].length===6&&p[1].every(n=>Number.isInteger(n)&&n>=28&&n<=76));
 let saved={};try{saved=JSON.parse(localStorage.getItem('ltune-v1')||'{}')||{}}catch{}let custom=validCustom(saved.custom)?saved.custom:[], appearance=['system','light','dark'].includes(saved.appearance)?saved.appearance:'system', presetIndex=0, selected=0, auto=true, done=new Set(), ctx, stream, analyser, frame=0, running=false, pending=false, refOsc=null, muteUntil=0, history=[], lastValid=0, stableSince=0, lastIndex=-1;
-const hz=n=>440*2**((n-69)/12), noteName=n=>names[n%12], full=n=>noteName(n)+ (Math.floor(n/12)-1), all=()=>builtins.concat(custom), tuning=()=>all()[presetIndex][1];
+const A4=440;
+const hz=n=>A4*2**((n-69)/12), noteName=n=>names[n%12], full=n=>noteName(n)+ (Math.floor(n/12)-1), all=()=>builtins.concat(custom), tuning=()=>all()[presetIndex][1];
 function store(){try{localStorage.setItem('ltune-v1',JSON.stringify({custom,appearance,presetIndex}))}catch{}}
 function theme(){document.body.classList.toggle('light',appearance==='light'||(appearance==='system'&&matchMedia('(prefers-color-scheme:light)').matches));$('appearance').value=appearance;document.querySelector('meta[name=theme-color]').content=document.body.classList.contains('light')?'#f5f5f7':'#0c0d10'}
 function presets(){let p=$('preset');p.replaceChildren();all().forEach(([name,notes],i)=>{let o=new Option(name,i);p.add(o)});p.value=presetIndex; $('presetName').textContent=all()[presetIndex][0];$('presetNotes').textContent=tuning().map(noteName).join(' ')}
@@ -14,10 +15,11 @@ function idle(msg){angle=goal=0;let n=tuning()[selected];$('note').innerHTML=not
 function changePreset(i){presetIndex=i;selected=0;done.clear();resetPitch();presets();strings();idle(micStatus());store()}
 for(let i=0;i<=50;i++){let a=Math.PI-i*Math.PI/50,r=i%5===0?143:151;let l=document.createElementNS('http://www.w3.org/2000/svg','line');for(let [k,v] of Object.entries({x1:170+158*Math.cos(a),y1:174-158*Math.sin(a),x2:170+r*Math.cos(a),y2:174-r*Math.sin(a),stroke:'var(--muted)','stroke-opacity':i%5===0?.85:.45,'stroke-width':i%5===0?2:1}))l.setAttribute(k,v);$('ticks').append(l)}
 // Average samples before decimation to keep the analysis cost low on phones.
-const samples=new Float32Array(4096), diff=new Float64Array(2048);
+const ANALYSIS_SECONDS=.16;
+const samples=new Float32Array(6144), diff=new Float64Array(2048);
 function yin(buf,sr){
   const step=Math.max(1,Math.floor(sr/18000)), rate=sr/step;
-  const count=Math.min(samples.length,Math.floor(buf.length/step),Math.ceil(rate*.09));
+  const count=Math.min(samples.length,Math.floor(buf.length/step),Math.round(rate*ANALYSIS_SECONDS));
   let sum=0,power=0;
   for(let i=0,j=buf.length-count*step;i<count;i++){
     let x=0;
@@ -26,11 +28,13 @@ function yin(buf,sr){
     samples[i]=x;sum+=x;power+=x*x;
   }
   if(power/count-(sum/count)**2<.0008**2)return null;
-  const max=Math.min(Math.ceil(rate/32),Math.floor(count/2)-1), width=count-max;
+  // Keep the initial estimate responsive. Use older samples only for refinement.
+  const recent=Math.min(count,Math.round(rate*.08));
+  const max=Math.min(Math.ceil(rate/32),Math.floor(recent/2)-1), width=recent-max;
 
   for(let lag=1;lag<=max;lag++){
     let error=0;
-    for(let i=0;i<width;i++){
+    for(let i=count-recent;i<count-max;i++){
       const e=samples[i]-samples[i+lag];
       error+=e*e;
     }
@@ -58,8 +62,11 @@ function yin(buf,sr){
   if(!period)return null;
   const a=diff[period-1],b=diff[period],c=diff[period+1];
   const coarse=rate/(period+.5*(a-c)/(a+c-2*b));
-  if(coarse*count/rate<10)return coarse;
-  return fundamental(coarse,rate,count,power/count);
+  // Limit the phase baseline for high strings and when a new note starts.
+  const length=Math.min(count,Math.round(rate*Math.max(.08,Math.min(.16,26/coarse))));
+  if(length*coarse/rate<10)return coarse;
+  if(length<count)samples.copyWithin(0,count-length,count);
+  return fundamental(coarse,rate,length,power/count);
 }
 
 // Measure phase drift at the fundamental across overlapping Hann windows.
@@ -148,7 +155,7 @@ function analyze(t){
   }
   if(performance.now()<muteUntil){resetPitch();idle('Referans ses çalınıyor');return}let f=yin(buffer,ctx.sampleRate);if(!f||!Number.isFinite(f)){stableSince=0;if(lastValid&&t-lastValid>300){resetPitch();idle('Teli çal')}
   if(!lastValid&&peak>.002&&$('status').textContent!=='Ses var · tek tel çal')$('status').textContent='Ses var · tek tel çal';
-  return}lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];f=Number(f.toFixed(2));let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/440))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');goal=Math.max(-50,Math.min(50,cents))*1.8;$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350&&!done.has(selected)){done.add(selected);updateStrings()}}else {stableSince=0;if(Math.abs(cents)>5&&done.delete(selected))updateStrings()}}
+  return}lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/A4))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');goal=Math.max(-50,Math.min(50,cents))*1.8;$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350&&!done.has(selected)){done.add(selected);updateStrings()}}else {stableSince=0;if(Math.abs(cents)>5&&done.delete(selected))updateStrings()}}
 let buffer;
 async function audio(){if(!ctx||ctx.state==='closed')ctx=new (window.AudioContext||window.webkitAudioContext)();if(ctx.state==='suspended'||ctx.state==='interrupted')await ctx.resume();return ctx}
 
@@ -212,7 +219,7 @@ async function start(defaultInput=false){
 function connectInput(){
     if(!ctx||ctx.state==='closed')ctx=new (window.AudioContext||window.webkitAudioContext)();
     analyser=ctx.createAnalyser();
-    analyser.fftSize=Math.min(32768,2**Math.ceil(Math.log2(ctx.sampleRate*.08)));
+    analyser.fftSize=Math.min(32768,2**Math.ceil(Math.log2(ctx.sampleRate*ANALYSIS_SECONDS)));
     buffer=new Float32Array(analyser.fftSize);
     source=ctx.createMediaStreamSource(stream);
     silent=ctx.createGain();
