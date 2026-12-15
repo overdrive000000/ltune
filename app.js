@@ -110,6 +110,33 @@ function fundamental(coarse,rate,count,meanSquare){
   const refined=coarse+drift*rate/(2*Math.PI*shift);
   return Math.abs(1200*Math.log2(refined/coarse))<40?refined:coarse;
 }
+// A weak lower tone can take over the period estimate as a string decays.
+// Verify the old pitch independently, without snapping to the target note.
+function trackPitch(f,buf,sr,previous){
+  if(!previous||!f||Math.abs(1200*Math.log2(2*f/previous))>60)return f;
+  const step=Math.max(1,Math.floor(sr/12000)),rate=sr/step;
+  const length=Math.min(Math.floor(buf.length/step),Math.round(.16*rate));
+  let power=0;
+  for(let i=0,j=buf.length-length*step;i<length;i++,j+=step){
+    samples[i]=buf[j];
+    power+=samples[i]*samples[i];
+  }
+  function energy(freq){
+    const omega=2*Math.PI*freq/rate,c=Math.cos(omega),s=Math.sin(omega);
+    let x=1,y=0,re=0,im=0;
+    for(let i=0;i<length;i++){
+      const v=samples[i]*(.5-.5*Math.cos(2*Math.PI*i/(length-1)));
+      re+=v*x;im+=v*y;
+      const next=x*c-y*s;
+      y=y*c+x*s;x=next;
+    }
+    return re*re+im*im;
+  }
+  const low=energy(f),high=energy(f*2);
+  if(low>high)return f;
+  if(high<low*2||high<.015*power*length)return null;
+  return fundamental(2*f,rate,length,power/length);
+}
 function drawWave(buf){let c=$('wave'),w=c.clientWidth,h=c.clientHeight,dpr=Math.min(devicePixelRatio||1,2);if(c.width!==Math.round(w*dpr)||c.height!==Math.round(h*dpr)){c.width=Math.round(w*dpr);c.height=Math.round(h*dpr)}let g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);g.strokeStyle=getComputedStyle(document.body).getPropertyValue('--accent').trim();g.lineWidth=2*dpr;g.lineCap='round';for(let i=0;i<48;i++){let amp=0;if(buf){let start=Math.floor(i*buf.length/48),end=Math.floor((i+1)*buf.length/48);for(let j=start;j<end;j++)amp+=buf[j]**2;amp=Math.sqrt(amp/(end-start))}let x=(i+.5)*c.width/48,y=Math.max(dpr,Math.min(c.height*.42,amp*c.height*18));g.globalAlpha=.25+ .75*Math.sin(Math.PI*(i+.5)/48);g.beginPath();g.moveTo(x,c.height/2-y);g.lineTo(x,c.height/2+y);g.stroke()}}
 let lastAnalysis=0,lastFrame=0,angle=0,goal=0;
 function loop(t){
@@ -153,9 +180,25 @@ function analyze(t){
     if(!noInput){noInput=true;resetPitch();idle('Ses gelmiyor · göstergeye dokun')}
     return;
   }
-  if(performance.now()<muteUntil){resetPitch();idle('Referans ses çalınıyor');return}let f=yin(buffer,ctx.sampleRate);if(!f||!Number.isFinite(f)){stableSince=0;if(lastValid&&t-lastValid>300){resetPitch();idle('Teli çal')}
+  if(performance.now()<muteUntil){resetPitch();idle('Referans ses çalınıyor');return}
+  let f=yin(buffer,ctx.sampleRate);
+  const previous=history.length>=2&&t-lastValid<220?history[history.length-1]:0;
+  f=trackPitch(f,buffer,ctx.sampleRate,previous);
+  const targets=tuning();
+  const outside=f&&!(auto?targets:[targets[selected]]).some(n=>Math.abs(1200*Math.log2(f/hz(n)))<=400);
+  if(outside){
+    stableSince=0;
+    if(!lastValid||t-lastValid>250){
+      resetPitch();
+      if($('status').textContent!=='Teli tekrar çal')idle('Teli tekrar çal');
+    }
+    return;
+  }
+  if(!f||!Number.isFinite(f)){stableSince=0;if(lastValid&&t-lastValid>300){resetPitch();idle('Teli çal')}
   if(!lastValid&&peak>.002&&$('status').textContent!=='Ses var · tek tel çal')$('status').textContent='Ses var · tek tel çal';
-  return}lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/A4))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');goal=Math.max(-50,Math.min(50,cents))*1.8;$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350&&!done.has(selected)){done.add(selected);updateStrings()}}else {stableSince=0;if(Math.abs(cents)>5&&done.delete(selected))updateStrings()}}
+  return}
+  if(t-lastValid>220)history=[];
+  lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/A4))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');goal=Math.max(-50,Math.min(50,cents))*1.8;$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350&&!done.has(selected)){done.add(selected);updateStrings()}}else {stableSince=0;if(Math.abs(cents)>5&&done.delete(selected))updateStrings()}}
 let buffer;
 async function audio(){if(!ctx||ctx.state==='closed')ctx=new (window.AudioContext||window.webkitAudioContext)();if(ctx.state==='suspended'||ctx.state==='interrupted')await ctx.resume();return ctx}
 
