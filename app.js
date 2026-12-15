@@ -7,11 +7,11 @@ const hz=n=>440*2**((n-69)/12), noteName=n=>names[n%12], full=n=>noteName(n)+ (M
 function store(){try{localStorage.setItem('ltune-v1',JSON.stringify({custom,appearance,presetIndex}))}catch{}}
 function theme(){document.body.classList.toggle('light',appearance==='light'||(appearance==='system'&&matchMedia('(prefers-color-scheme:light)').matches));$('appearance').value=appearance;document.querySelector('meta[name=theme-color]').content=document.body.classList.contains('light')?'#f5f5f7':'#0c0d10'}
 function presets(){let p=$('preset');p.replaceChildren();all().forEach(([name,notes],i)=>{let o=new Option(name,i);p.add(o)});p.value=presetIndex; $('presetName').textContent=all()[presetIndex][0];$('presetNotes').textContent=tuning().map(noteName).join(' ')}
-function strings(){let s=$('strings');s.replaceChildren();tuning().forEach((n,i)=>{let b=document.createElement('button');b.innerHTML=`<small>${6-i}. tel</small>${noteName(n)}`;b.setAttribute('aria-label',`${6-i}. tel ${full(n)}`);b.onclick=()=>{auto=false;selected=i;resetPitch();idle(running?'Teli çal':'Mikrofonu başlat');updateStrings()};s.append(b)});updateStrings()}
+function strings(){let s=$('strings');s.replaceChildren();tuning().forEach((n,i)=>{let b=document.createElement('button');b.innerHTML=`<small>${6-i}. tel</small>${noteName(n)}`;b.setAttribute('aria-label',`${6-i}. tel ${full(n)}`);b.onclick=()=>{auto=false;selected=i;resetPitch();idle(micStatus());updateStrings()};s.append(b)});updateStrings()}
 function updateStrings(){[...$('strings').children].forEach((b,i)=>{b.classList.toggle('selected',i===selected);b.classList.toggle('done',done.has(i));b.setAttribute('aria-pressed',i===selected)});$('auto').setAttribute('aria-pressed',auto);$('auto').textContent=auto?'Otomatik':'Manuel'}
 function resetPitch(){history=[];stableSince=0;lastIndex=-1;lastValid=0}
 function idle(msg){angle=goal=0;let n=tuning()[selected];$('note').innerHTML=noteName(n)+'<sub>'+ (Math.floor(n/12)-1)+'</sub>';$('freq').textContent=hz(n).toFixed(2)+' Hz';$('cent').textContent='— cent';$('cent').style.color='var(--muted)';$('status').textContent=msg;$('needle').setAttribute('opacity','.22');$('needle').setAttribute('transform','rotate(0 170 174)')}
-function changePreset(i){presetIndex=i;selected=0;done.clear();resetPitch();presets();strings();idle(running?'Teli çal':'Mikrofonu başlat');store()}
+function changePreset(i){presetIndex=i;selected=0;done.clear();resetPitch();presets();strings();idle(micStatus());store()}
 for(let i=0;i<=50;i++){let a=Math.PI-i*Math.PI/50,r=i%5===0?143:151;let l=document.createElementNS('http://www.w3.org/2000/svg','line');for(let [k,v] of Object.entries({x1:170+158*Math.cos(a),y1:174-158*Math.sin(a),x2:170+r*Math.cos(a),y2:174-r*Math.sin(a),stroke:'var(--muted)','stroke-opacity':i%5===0?.85:.45,'stroke-width':i%5===0?2:1}))l.setAttribute(k,v);$('ticks').append(l)}
 // Average samples before decimation to keep the analysis cost low on phones.
 const samples=new Float32Array(4096), diff=new Float64Array(2048);
@@ -25,7 +25,7 @@ function yin(buf,sr){
     x/=step;
     samples[i]=x;sum+=x;power+=x*x;
   }
-  if(power/count-(sum/count)**2<.003**2)return null;
+  if(power/count-(sum/count)**2<.0008**2)return null;
   const max=Math.min(Math.ceil(rate/32),Math.floor(count/2)-1), width=count-max;
 
   for(let lag=1;lag<=max;lag++){
@@ -66,7 +66,7 @@ function loop(t){
   frame=requestAnimationFrame(loop);
   const dt=Math.min(40,t-lastFrame);
   lastFrame=t;
-  if(t-lastAnalysis>=30){
+  if(ctx.state==='running'&&!stream.getAudioTracks()[0]?.muted&&t-lastAnalysis>=30){
     lastAnalysis=t;
     analyze(t);
   }
@@ -80,9 +80,86 @@ function analyze(t){
   analyser.getFloatTimeDomainData(buffer);drawWave(buffer);if(performance.now()<muteUntil){resetPitch();idle('Referans ses çalınıyor');return}let f=yin(buffer,ctx.sampleRate);if(!f||!Number.isFinite(f)){stableSince=0;if(lastValid&&t-lastValid>300){resetPitch();idle('Teli çal')}return}lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/440))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');goal=Math.max(-50,Math.min(50,cents))*1.8;$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350&&!done.has(selected)){done.add(selected);updateStrings()}}else {stableSince=0;if(Math.abs(cents)>5&&done.delete(selected))updateStrings()}}
 let buffer;
 async function audio(){if(!ctx||ctx.state==='closed')ctx=new (window.AudioContext||window.webkitAudioContext)();if(ctx.state==='suspended'||ctx.state==='interrupted')await ctx.resume();return ctx}
-async function start(){if(pending)return;pending=true;$('mic').disabled=true;$('error').textContent='';try{if(!navigator.mediaDevices?.getUserMedia)throw new Error('Mikrofon için HTTPS bağlantısı gerekir.');await audio();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1},video:false});await audio();analyser=ctx.createAnalyser();analyser.fftSize=Math.min(32768,2**Math.ceil(Math.log2(ctx.sampleRate*.08)));buffer=new Float32Array(analyser.fftSize);ctx.createMediaStreamSource(stream).connect(analyser);running=true;resetPitch();$('mic').textContent='Mikrofonu durdur';idle('Teli çal');frame=requestAnimationFrame(loop);stream.getAudioTracks().forEach(track=>track.onended=stop)}catch(e){stop();$('error').textContent=e.name==='NotAllowedError'?'Mikrofon izni verilmedi. Safari veya iPhone ayarlarından izin ver.':e.message||'Mikrofon başlatılamadı.'}finally{pending=false;$('mic').disabled=false}}
-function stop(){running=false;cancelAnimationFrame(frame);if(stream){stream.getTracks().forEach(t=>{t.onended=null;t.stop()});stream=null}resetPitch();$('mic').textContent='Mikrofonu başlat';idle('Mikrofonu başlat');drawWave(null)}
-$('mic').onclick=()=>running?stop():start();$('tone').onclick=async()=>{try{await audio();if(refOsc){try{refOsc.stop()}catch{}refOsc=null;muteUntil=performance.now()+250;$('tone').textContent='♪ Referans ses';return}let o=ctx.createOscillator(),g=ctx.createGain();o.type='triangle';o.frequency.value=hz(tuning()[selected]);let now=ctx.currentTime;g.gain.setValueAtTime(0,now);g.gain.linearRampToValueAtTime(.12,now+.05);g.gain.setValueAtTime(.12,now+1.2);g.gain.linearRampToValueAtTime(0,now+1.6);o.connect(g).connect(ctx.destination);refOsc=o;muteUntil=performance.now()+1850;$('tone').textContent='■ Sesi durdur';o.start();o.stop(now+1.65);o.onended=()=>{if(refOsc===o){refOsc=null;$('tone').textContent='♪ Referans ses'}o.disconnect();g.disconnect()}}catch(e){$('error').textContent='Referans ses başlatılamadı.'}};
+
+let source,silent,blocked=false;
+function micStatus(){
+  if(!running)return blocked?'Mikrofon kullanılamıyor':'Mikrofon bekleniyor';
+  return ctx.state==='running'?'Teli çal':'Dinlemek için ekrana dokun';
+}
+function wake(){
+  if(document.hidden||blocked)return;
+  if(!running&&!pending)start();
+  if(ctx&&ctx.state!=='running')audio().catch(()=>idle(micStatus()));
+}
+async function start(){
+  if(pending||running||document.hidden||blocked)return;
+  pending=true;
+  $('error').textContent='';
+  idle('Mikrofon izni bekleniyor');
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw Error('Mikrofon için HTTPS bağlantısı gerekir.');
+    // Request capture before waiting for a user-gesture-gated AudioContext.
+    const capture=await navigator.mediaDevices.getUserMedia({audio:{
+      echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1
+    }});
+    if(document.hidden){capture.getTracks().forEach(track=>track.stop());return}
+    stream=capture;
+    if(!ctx||ctx.state==='closed')ctx=new (window.AudioContext||window.webkitAudioContext)();
+    analyser=ctx.createAnalyser();
+    analyser.fftSize=Math.min(32768,2**Math.ceil(Math.log2(ctx.sampleRate*.08)));
+    buffer=new Float32Array(analyser.fftSize);
+    source=ctx.createMediaStreamSource(stream);
+    silent=ctx.createGain();
+    silent.gain.value=0;
+    source.connect(analyser);
+    analyser.connect(silent);
+    silent.connect(ctx.destination);
+    running=true;
+    resetPitch();
+    ctx.onstatechange=()=>{
+      if(!running)return;
+      resetPitch();
+      idle(micStatus());
+      if(ctx.state==='interrupted'&&!document.hidden)ctx.resume().catch(()=>{});
+    };
+    idle(micStatus());
+    if(ctx.state!=='running')ctx.resume().catch(()=>idle(micStatus()));
+    frame=requestAnimationFrame(loop);
+    for(const track of stream.getAudioTracks()){
+      track.onended=()=>{stop();idle('Tekrar dinlemek için ekrana dokun')};
+      track.onmute=()=>{resetPitch();idle('Mikrofon kesildi')};
+      track.onunmute=()=>{wake();idle(micStatus())};
+    }
+  }catch(e){
+    blocked=e.name==='NotAllowedError'||!navigator.mediaDevices?.getUserMedia;
+    stop();
+    if(!blocked)idle('Tekrar denemek için ekrana dokun');
+    $('error').textContent=e.name==='NotAllowedError'?
+      'Tarayıcı ayarlarından mikrofon izni verip sayfayı yenile.':e.message||'Mikrofon açılamadı.';
+  }finally{pending=false}
+}
+function stop(){
+  running=false;
+  cancelAnimationFrame(frame);
+  if(ctx)ctx.onstatechange=null;
+  if(stream)for(const track of stream.getTracks()){
+    track.onended=track.onmute=track.onunmute=null;
+    track.stop();
+  }
+  for(const node of [source,analyser,silent])node?.disconnect();
+  stream=source=analyser=silent=null;
+  resetPitch();
+  idle(micStatus());
+  drawWave(null);
+}
+$('tone').onclick=async()=>{try{await audio();if(refOsc){try{refOsc.stop()}catch{}refOsc=null;muteUntil=performance.now()+250;$('tone').textContent='♪ Referans ses';return}let o=ctx.createOscillator(),g=ctx.createGain();o.type='triangle';o.frequency.value=hz(tuning()[selected]);let now=ctx.currentTime;g.gain.setValueAtTime(0,now);g.gain.linearRampToValueAtTime(.12,now+.05);g.gain.setValueAtTime(.12,now+1.2);g.gain.linearRampToValueAtTime(0,now+1.6);o.connect(g).connect(ctx.destination);refOsc=o;muteUntil=performance.now()+1850;$('tone').textContent='■ Sesi durdur';o.start();o.stop(now+1.65);o.onended=()=>{if(refOsc===o){refOsc=null;$('tone').textContent='♪ Referans ses'}o.disconnect();g.disconnect()}}catch(e){$('error').textContent='Referans ses başlatılamadı.'}};
 $('preset').onchange=e=>changePreset(+e.target.value);$('auto').onclick=()=>{auto=!auto;resetPitch();updateStrings()};$('theme').onclick=()=>{appearance=document.body.classList.contains('light')?'dark':'light';theme();store()};$('appearance').onchange=e=>{appearance=e.target.value;theme();store()};matchMedia('(prefers-color-scheme:light)').addEventListener('change',theme);
 $('settings').onclick=()=>{$('customMsg').textContent='';$('customNotes').replaceChildren();tuning().forEach((n,i)=>{let s=document.createElement('select');s.setAttribute('aria-label',`${6-i}. tel`);for(let k=28;k<=76;k++)s.add(new Option(full(k),k));s.value=n;$('customNotes').append(s)});$('dialog').showModal()};$('close').onclick=()=>$('dialog').close();$('saveCustom').onclick=()=>{let name=$('customName').value.trim();if(!name||custom.length>=100){$('customMsg').textContent='Bir ad gir veya özel akort sınırını kontrol et.';return}custom.push([name,[...$('customNotes').children].map(s=>+s.value)]);changePreset(all().length-1);$('customName').value='';$('dialog').close()};$('export').onclick=()=>{let u=URL.createObjectURL(new Blob([JSON.stringify({version:1,custom,appearance,presetIndex},null,2)],{type:'application/json'}));let a=document.createElement('a');a.href=u;a.download='Ltune-yedek.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)};$('import').onclick=()=>$('file').click();$('file').onchange=async e=>{try{let f=e.target.files[0];if(!f)return;if(f.size>100000)throw Error();let v=JSON.parse(await f.text());if(!validCustom(v.custom))throw Error();custom=v.custom;if(['system','dark','light'].includes(v.appearance))appearance=v.appearance;theme();changePreset(Number.isInteger(v.presetIndex)&&all()[v.presetIndex]?v.presetIndex:0);$('customMsg').textContent='Yedek yüklendi.'}catch{$('customMsg').textContent='Geçersiz yedek dosyası.'}finally{e.target.value=''}};
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&running)stop()});window.addEventListener('pagehide',()=>{if(running)stop()});presetIndex=Number.isInteger(saved.presetIndex)&&all()[saved.presetIndex]?saved.presetIndex:0;theme();changePreset(presetIndex);drawWave(null);if('serviceWorker'in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('./sw.js').catch(console.warn);
+
+document.addEventListener('visibilitychange',()=>document.hidden?stop():wake());
+window.addEventListener('pagehide',stop);
+window.addEventListener('pageshow',wake);
+for(const event of ['touchend','click','keydown'])document.addEventListener(event,wake,true);
+presetIndex=Number.isInteger(saved.presetIndex)&&all()[saved.presetIndex]?saved.presetIndex:0;theme();changePreset(presetIndex);drawWave(null);if('serviceWorker'in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('./sw.js').catch(console.warn);
+
+start();
