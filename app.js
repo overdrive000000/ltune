@@ -10,7 +10,7 @@ function presets(){let p=$('preset');p.replaceChildren();all().forEach(([name,no
 function strings(){let s=$('strings');s.replaceChildren();tuning().forEach((n,i)=>{let b=document.createElement('button');b.innerHTML=`<small>${6-i}. tel</small>${noteName(n)}`;b.setAttribute('aria-label',`${6-i}. tel ${full(n)}`);b.onclick=()=>{auto=false;selected=i;resetPitch();idle(micStatus());updateStrings()};s.append(b)});updateStrings()}
 function updateStrings(){[...$('strings').children].forEach((b,i)=>{b.classList.toggle('selected',i===selected);b.classList.toggle('done',done.has(i));b.setAttribute('aria-pressed',i===selected)});$('auto').setAttribute('aria-pressed',auto);$('auto').textContent=auto?'Otomatik':'Manuel'}
 function resetPitch(){history=[];stableSince=0;lastIndex=-1;lastValid=0}
-function idle(msg){angle=goal=0;let n=tuning()[selected];$('note').innerHTML=noteName(n)+'<sub>'+ (Math.floor(n/12)-1)+'</sub>';$('freq').textContent=hz(n).toFixed(2)+' Hz';$('cent').textContent='— cent';$('cent').style.color='var(--muted)';$('status').textContent=msg;$('needle').setAttribute('opacity','.22');$('needle').setAttribute('transform','rotate(0 170 174)')}
+function idle(msg){angle=goal=0;let n=tuning()[selected];$('note').innerHTML=noteName(n)+'<sub>'+ (Math.floor(n/12)-1)+'</sub>';$('freq').textContent='Hedef '+hz(n).toFixed(2)+' Hz';$('cent').textContent='— cent';$('cent').style.color='var(--muted)';$('status').textContent=msg;$('needle').setAttribute('opacity','.22');$('needle').setAttribute('transform','rotate(0 170 174)')}
 function changePreset(i){presetIndex=i;selected=0;done.clear();resetPitch();presets();strings();idle(micStatus());store()}
 for(let i=0;i<=50;i++){let a=Math.PI-i*Math.PI/50,r=i%5===0?143:151;let l=document.createElementNS('http://www.w3.org/2000/svg','line');for(let [k,v] of Object.entries({x1:170+158*Math.cos(a),y1:174-158*Math.sin(a),x2:170+r*Math.cos(a),y2:174-r*Math.sin(a),stroke:'var(--muted)','stroke-opacity':i%5===0?.85:.45,'stroke-width':i%5===0?2:1}))l.setAttribute(k,v);$('ticks').append(l)}
 // Average samples before decimation to keep the analysis cost low on phones.
@@ -57,7 +57,31 @@ function yin(buf,sr){
   }
   if(!period)return null;
   const a=diff[period-1],b=diff[period],c=diff[period+1];
-  return rate/(period+.5*(a-c)/(a+c-2*b));
+  const coarse=rate/(period+.5*(a-c)/(a+c-2*b));
+  if(coarse*count/rate<10)return coarse;
+  return fundamental(coarse,rate,count,power/count);
+}
+
+// Measure phase drift at the fundamental across overlapping Hann windows.
+// Stretched upper partials can bias the period even when the string is in tune.
+function fundamental(coarse,rate,count,meanSquare){
+  const shift=Math.floor(count/3),width=count-shift;
+  const omega=2*Math.PI*coarse/rate;
+  const cos=Math.cos(omega),sin=Math.sin(omega);
+  let x=1,y=0,ar=0,ai=0,br=0,bi=0;
+  for(let i=0;i<width;i++){
+    const w=.5-.5*Math.cos(2*Math.PI*i/(width-1));
+    const a=w*samples[i],b=w*samples[i+shift];
+    ar+=a*x;ai-=a*y;br+=b*x;bi-=b*y;
+    const next=x*cos-y*sin;
+    y=y*cos+x*sin;x=next;
+  }
+  const minPower=meanSquare*width*width*.001;
+  if(Math.min(ar*ar+ai*ai,br*br+bi*bi)<minPower)return coarse;
+  const phase=Math.atan2(bi*ar-br*ai,br*ar+bi*ai)-omega*shift;
+  const drift=Math.atan2(Math.sin(phase),Math.cos(phase));
+  const refined=coarse+drift*rate/(2*Math.PI*shift);
+  return Math.abs(1200*Math.log2(refined/coarse))<40?refined:coarse;
 }
 function drawWave(buf){let c=$('wave'),w=c.clientWidth,h=c.clientHeight,dpr=Math.min(devicePixelRatio||1,2);if(c.width!==Math.round(w*dpr)||c.height!==Math.round(h*dpr)){c.width=Math.round(w*dpr);c.height=Math.round(h*dpr)}let g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);g.strokeStyle=getComputedStyle(document.body).getPropertyValue('--accent').trim();g.lineWidth=2*dpr;g.lineCap='round';for(let i=0;i<48;i++){let amp=0;if(buf){let start=Math.floor(i*buf.length/48),end=Math.floor((i+1)*buf.length/48);for(let j=start;j<end;j++)amp+=buf[j]**2;amp=Math.sqrt(amp/(end-start))}let x=(i+.5)*c.width/48,y=Math.max(dpr,Math.min(c.height*.42,amp*c.height*18));g.globalAlpha=.25+ .75*Math.sin(Math.PI*(i+.5)/48);g.beginPath();g.moveTo(x,c.height/2-y);g.lineTo(x,c.height/2+y);g.stroke()}}
 let lastAnalysis=0,lastFrame=0,angle=0,goal=0;
@@ -66,7 +90,7 @@ function loop(t){
   frame=requestAnimationFrame(loop);
   const dt=Math.min(40,t-lastFrame);
   lastFrame=t;
-  if(ctx.state==='running'&&!stream.getAudioTracks()[0]?.muted&&t-lastAnalysis>=30){
+  if(ctx.state==='running'&&t-lastAnalysis>=30){
     lastAnalysis=t;
     analyze(t);
   }
@@ -77,6 +101,15 @@ function loop(t){
   }
 }
 function analyze(t){
+  if(stream.getAudioTracks()[0]?.muted){
+    if(t-lastSignal>2200&&!noInput){
+      noInput=true;
+      resetPitch();
+      idle('Mikrofon kesildi · göstergeye dokun');
+      drawWave(null);
+    }
+    return;
+  }
   analyser.getFloatTimeDomainData(buffer);
   drawWave(buffer);
   let peak=0;
@@ -95,7 +128,7 @@ function analyze(t){
   }
   if(performance.now()<muteUntil){resetPitch();idle('Referans ses çalınıyor');return}let f=yin(buffer,ctx.sampleRate);if(!f||!Number.isFinite(f)){stableSince=0;if(lastValid&&t-lastValid>300){resetPitch();idle('Teli çal')}
   if(!lastValid&&peak>.002&&$('status').textContent!=='Ses var · tek tel çal')$('status').textContent='Ses var · tek tel çal';
-  return}lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/440))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');goal=Math.max(-50,Math.min(50,cents))*1.8;$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350&&!done.has(selected)){done.add(selected);updateStrings()}}else {stableSince=0;if(Math.abs(cents)>5&&done.delete(selected))updateStrings()}}
+  return}lastValid=t;history.push(f);if(history.length>3)history.shift();f=[...history].sort((a,b)=>a-b)[Math.floor(history.length/2)];f=Number(f.toFixed(2));let distances=tuning().map(n=>1200*Math.log2(f/hz(n)));if(auto){let i=distances.reduce((best,v,i)=>Math.abs(v)<Math.abs(distances[best])?i:best,0);if(i!==selected){selected=i;updateStrings()}}let cents=distances[selected], target=tuning()[selected], actual=Math.max(0,Math.min(127,Math.round(69+12*Math.log2(f/440))));let ok=Math.abs(cents)<=3;let color=ok?'var(--green)':'#e6a557';$('note').innerHTML=noteName(actual)+'<sub>'+ (Math.floor(actual/12)-1)+'</sub>';$('freq').textContent=f.toFixed(2)+' Hz';$('cent').textContent=(Math.abs(cents)<.5?'0':(cents>0?'+':'')+Math.round(cents))+' cent';$('cent').style.color=color;$('needle').setAttribute('opacity','1');goal=Math.max(-50,Math.min(50,cents))*1.8;$('needle').firstElementChild.setAttribute('stroke',color);$('status').textContent=ok?'✓ Akort doğru':cents<0?'Pes · teli sık':'Tiz · teli gevşet';if(ok){if(lastIndex!==selected||!stableSince){lastIndex=selected;stableSince=t}if(t-stableSince>350&&!done.has(selected)){done.add(selected);updateStrings()}}else {stableSince=0;if(Math.abs(cents)>5&&done.delete(selected))updateStrings()}}
 let buffer;
 async function audio(){if(!ctx||ctx.state==='closed')ctx=new (window.AudioContext||window.webkitAudioContext)();if(ctx.state==='suspended'||ctx.state==='interrupted')await ctx.resume();return ctx}
 
@@ -114,7 +147,7 @@ async function autoListen(){
 function activate(){
   if(document.hidden||pending)return;
   if(blocked){idle('Site ayarlarından mikrofon izni ver ve yenile');return}
-  if(running&&ctx.state!=='running'){wake();return}
+  if(running&&ctx.state!=='running'&&!stream.getAudioTracks()[0]?.muted){wake();return}
   const retry=noInput||stream?.getAudioTracks()[0]?.muted;
   if(retry){
     stop();
@@ -182,7 +215,7 @@ function connectInput(){
     for(const track of stream.getAudioTracks()){
       track.onended=()=>{stop();idle('Tekrar dinlemek için göstergeye dokun')};
       track.onmute=()=>{resetPitch();idle('Mikrofon kesildi · göstergeye dokun')};
-      track.onunmute=()=>{wake();idle(micStatus())};
+      track.onunmute=()=>{lastSignal=performance.now();noInput=false;wake();idle(micStatus())};
     }
 }
 function disconnectAudio(){
